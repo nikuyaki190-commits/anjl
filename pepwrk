@@ -1,0 +1,1184 @@
+-- ============================================================
+-- APL (Anime Pixel Legends) Auto-Trade with Built-In UI
+-- Pure Client-Side Luau (Volt / Potassium) — Zero External Libs
+-- PlaceId: 127888232241302
+-- ============================================================
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local TARGET_PLACE_ID = 127888232241302
+if game.PlaceId ~= TARGET_PLACE_ID then
+    return
+end
+
+-- Hot-reload cleanup
+if getgenv().APL_QTY_TRADE_CLEANUP then
+    pcall(getgenv().APL_QTY_TRADE_CLEANUP)
+    getgenv().APL_QTY_TRADE_CLEANUP = nil
+end
+
+-- ============================================================
+-- SERVICES & GAME MODULES
+-- ============================================================
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local lp = Players.LocalPlayer
+while not lp do
+    task.wait(0.2)
+    lp = Players.LocalPlayer
+end
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 60)
+local TradeRF = Remotes:WaitForChild("Trade", 60)
+local TradeEv = Remotes:WaitForChild("TradeEv", 60)
+local PetRF = Remotes:FindFirstChild("Pet")
+
+local TradeUI = require(ReplicatedStorage:WaitForChild("Client", 60):WaitForChild("TradeUI", 60))
+local Pets = require(ReplicatedStorage:WaitForChild("Shared", 60):WaitForChild("Pets", 60))
+local Defs = require(ReplicatedStorage:WaitForChild("Shared", 60):WaitForChild("Defs", 60))
+local Meta = require(ReplicatedStorage:WaitForChild("Shared", 60):WaitForChild("Meta", 60))
+
+local getUpval = (debug and debug.getupvalue) or getupvalue
+
+-- ============================================================
+-- STATE
+-- ============================================================
+local alive = true
+local autoRunning = true
+local roleMode = "SENDER" -- "SENDER" | "RECEIVER"
+local receiverUsername = "AKUNFAKE100"
+local activeFilter = "ALL" -- "ALL" | "SECRET" | "PET" | "OTHER"
+local connections = {}
+
+-- Selected quantities keyed by unique entry id:
+--   stack -> "egg:" .. stackKey
+--   pet   -> "pet:" .. petKey (groups identical pet types by key & count!)
+local selectedQty = {} -- [entryId] = number
+
+local tradeActive = false
+local tradeStartedAt = 0
+local itemsAdding = false
+local itemsAddedDone = false
+local readySent = false
+local lastAddedBatch = {}
+
+local statusLabel = nil
+local toggleBtn = nil
+local roleBtn = nil
+local receiverBox = nil
+local listScroll = nil
+
+local function setStatus(text, color)
+    print("[APL-TRADE-UI][" .. lp.Name .. "] " .. tostring(text))
+    if statusLabel then
+        statusLabel.Text = tostring(text)
+        statusLabel.TextColor3 = color or Color3.fromRGB(190, 200, 220)
+    end
+end
+
+-- ============================================================
+-- PLAYER DATA & INVENTORY SCANNER
+-- ============================================================
+local cachedUiCtx = nil
+local function getPlayerData()
+    if not cachedUiCtx and getUpval then
+        for _, fn in ipairs({ TradeUI.Open, TradeUI.RefreshList, TradeUI.Pick }) do
+            if type(fn) == "function" then
+                for i = 1, 20 do
+                    local ok, val = pcall(getUpval, fn, i)
+                    if ok and type(val) == "table" and type(val.data) == "function" then
+                        cachedUiCtx = val
+                        break
+                    end
+                end
+            end
+            if cachedUiCtx then break end
+        end
+    end
+    if cachedUiCtx then
+        local ok, d = pcall(cachedUiCtx.data)
+        if ok and type(d) == "table" then
+            return d
+        end
+    end
+    return nil
+end
+
+local function safeTradeCall(...)
+    local args = table.pack(...)
+    local ok, res = pcall(function()
+        return TradeRF:InvokeServer(table.unpack(args, 1, args.n))
+    end)
+    return ok and res or nil
+end
+
+local function dismissTradeDonePopup()
+    task.delay(0.5, function()
+        local pg = lp:FindFirstChild("PlayerGui")
+        if not pg then return end
+        for _, inst in ipairs(pg:GetDescendants()) do
+            if inst.Name == "TradeDone" and inst:IsA("GuiObject") then
+                pcall(function() inst:Destroy() end)
+            end
+        end
+    end)
+end
+
+local function classifyStack(v)
+    if v.char then
+        local okR, r = pcall(Defs.RarityOf, v.char)
+        if okR and type(r) == "table" and type(r.name) == "string" then
+            local rn = string.lower(r.name)
+            if string.find(rn, "divine") then return "SECRET", "DIVINE", Color3.fromRGB(255, 215, 70), 1 end
+            if string.find(rn, "secret") then return "SECRET", "SECRET", Color3.fromRGB(255, 95, 130), 2 end
+        end
+        local okS, resS = pcall(function() return Defs.IsSecret and Defs.IsSecret(v.char) end)
+        if okS and resS then return "SECRET", "SECRET", Color3.fromRGB(255, 95, 130), 2 end
+    end
+    return "OTHER", "ITEM", Color3.fromRGB(130, 190, 255), 4
+end
+
+local function scanInventoryEntries()
+    local d = getPlayerData()
+    if not d then return {} end
+
+    local entries = {}
+
+    -- 1. Stack items (Divine, Secret Heroes, Eggs, Tokens, Vouchers, Skins)
+    for _, v in ipairs(Pets.Stacks) do
+        if not v.bound then
+            local owned = Pets.Eggs(d, v.key) or 0
+            if owned > 0 then
+                local cat, badge, color, order = classifyStack(v)
+                table.insert(entries, {
+                    id = "egg:" .. tostring(v.key),
+                    kind = "egg",
+                    key = v.key,
+                    name = v.name or tostring(v.key),
+                    owned = owned,
+                    category = cat,
+                    badge = badge,
+                    color = color,
+                    order = order,
+                })
+            end
+        end
+    end
+
+    -- 2. Pets (grouped by pet key)
+    if type(d.petBag) == "table" then
+        local grouped = {}
+        for petId, petData in pairs(d.petBag) do
+            if type(petData) == "table" and petData.k then
+                local pk = tostring(petData.k)
+                if not grouped[pk] then
+                    local okDef, def = pcall(Pets.Def, pk)
+                    local okR, rInfo = pcall(Pets.RarityInfo, okDef and def and def.rarity)
+                    local rName = (okR and type(rInfo) == "table" and rInfo.name) or "Pet"
+                    local isSec = string.find(string.lower(rName), "secret") ~= nil
+                    grouped[pk] = {
+                        id = "pet:" .. pk,
+                        kind = "pet",
+                        key = pk,
+                        name = (okDef and def and def.name) or pk,
+                        owned = 0,
+                        petIds = {},
+                        category = isSec and "SECRET" or "PET",
+                        isPet = true,
+                        badge = isSec and "SEC PET" or string.upper(rName),
+                        color = isSec and Color3.fromRGB(200, 115, 255) or Color3.fromRGB(120, 225, 180),
+                        order = isSec and 3 or 5,
+                    }
+                end
+                grouped[pk].owned = grouped[pk].owned + 1
+                table.insert(grouped[pk].petIds, {
+                    id = petId,
+                    equipped = (petId == d.petId),
+                })
+            end
+        end
+        for _, g in pairs(grouped) do
+            table.insert(entries, g)
+        end
+    end
+
+    -- 3. Tradeable Gear (grouped by gear type + rarity, skip yang sedang dipakai)
+    if type(d.gear) == "table" then
+        local gearGrouped = {}
+        for gearId, gearData in pairs(d.gear) do
+            if type(gearData) == "table" then
+                local isWorn = false
+                pcall(function() isWorn = Meta.Wearer(d, gearId) ~= nil end)
+                local isSmith = d.smithPending and d.smithPending.id == gearId
+                local okT, canTrade = pcall(Meta.GearTradeable, gearData)
+                if not isWorn and not isSmith and okT and canTrade then
+                    local okN, gName = pcall(Meta.GearName, gearData)
+                    local gearName = (okN and gName) or tostring(gearData.t or "Gear")
+                    local rNum = tonumber(gearData.r) or 4
+                    local rInfo = Meta.GearRarities and Meta.GearRarities[rNum]
+                    local rName = (type(rInfo) == "table" and rInfo.name) or "Gear"
+                    local gk = tostring(gearData.t or gearName) .. "_" .. tostring(rNum)
+
+                    if not gearGrouped[gk] then
+                        local badge, color, ord
+                        if rNum >= 8 then
+                            badge, color, ord = "DIV GEAR", Color3.fromRGB(255, 215, 70), 1
+                        elseif rNum == 7 then
+                            badge, color, ord = "SEC GEAR", Color3.fromRGB(255, 95, 130), 2
+                        elseif rNum == 6 then
+                            badge, color, ord = "LIMITED", Color3.fromRGB(195, 115, 255), 4
+                        elseif rNum == 5 then
+                            badge, color, ord = "MYTHIC", Color3.fromRGB(255, 155, 75), 5
+                        else
+                            badge, color, ord = string.upper(rName), Color3.fromRGB(110, 200, 255), 6
+                        end
+
+                        gearGrouped[gk] = {
+                            id = "gear:" .. gk,
+                            kind = "gear",
+                            key = gk,
+                            name = gearName,
+                            owned = 0,
+                            gearIds = {},
+                            category = (rNum >= 7) and "SECRET" or "GEAR",
+                            isGear = true,
+                            badge = badge,
+                            color = color,
+                            order = ord,
+                        }
+                    end
+                    gearGrouped[gk].owned = gearGrouped[gk].owned + 1
+                    table.insert(gearGrouped[gk].gearIds, {
+                        id = gearId,
+                        level = tonumber(gearData.l) or 0,
+                    })
+                end
+            end
+        end
+        for _, gg in pairs(gearGrouped) do
+            table.insert(entries, gg)
+        end
+    end
+
+    table.sort(entries, function(a, b)
+        if a.order ~= b.order then return a.order < b.order end
+        return a.name < b.name
+    end)
+
+    return entries
+end
+
+local function buildSelectedTradeBatch()
+    local entries = scanInventoryEntries()
+    local batch = {}
+    for _, e in ipairs(entries) do
+        local want = math.floor(tonumber(selectedQty[e.id]) or 0)
+        if want > 0 then
+            if e.kind == "egg" then
+                local qty = math.min(want, e.owned)
+                if qty > 0 then
+                    table.insert(batch, {
+                        entryId = e.id,
+                        kind = "egg",
+                        key = e.key,
+                        name = e.name,
+                        qty = qty,
+                    })
+                end
+            elseif e.kind == "pet" then
+                -- Prioritaskan pet yang tidak sedang dipakai dulu
+                table.sort(e.petIds, function(a, b)
+                    return (not a.equipped) and b.equipped
+                end)
+                local take = math.min(want, #e.petIds)
+                for i = 1, take do
+                    table.insert(batch, {
+                        entryId = e.id,
+                        kind = "pet",
+                        key = e.petIds[i].id,
+                        name = e.name,
+                        qty = 1,
+                        equipped = e.petIds[i].equipped,
+                    })
+                end
+            elseif e.kind == "gear" then
+                -- Prioritaskan gear level rendah (+0) dulu saat dikirim
+                table.sort(e.gearIds, function(a, b)
+                    return a.level < b.level
+                end)
+                local take = math.min(want, #e.gearIds)
+                for i = 1, take do
+                    table.insert(batch, {
+                        entryId = e.id,
+                        kind = "gear",
+                        key = e.gearIds[i].id,
+                        name = e.name,
+                        qty = 1,
+                    })
+                end
+            end
+        end
+    end
+    return batch
+end
+
+-- ============================================================
+-- UI BUILDER (CLEAN DARK THEME, DRAGGABLE, ZERO EXTERNAL LIBS)
+-- ============================================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "APL_AutoTrade_UI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local parentOk = false
+if gethui then
+    parentOk = pcall(function() screenGui.Parent = gethui() end)
+end
+if not parentOk then
+    parentOk = pcall(function() screenGui.Parent = CoreGui end)
+end
+if not parentOk then
+    screenGui.Parent = lp:WaitForChild("PlayerGui")
+end
+
+local function corner(inst, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = inst
+    return c
+end
+
+local function stroke(inst, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or Color3.fromRGB(55, 62, 82)
+    s.Thickness = thickness or 1
+    s.Parent = inst
+    return s
+end
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.fromOffset(420, 490)
+main.Position = UDim2.new(0.5, -210, 0.5, -245)
+main.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
+main.BorderSizePixel = 0
+main.Active = true
+main.Parent = screenGui
+corner(main, 12)
+stroke(main, Color3.fromRGB(60, 70, 96), 1.5)
+
+-- Topbar (Draggable)
+local topbar = Instance.new("Frame")
+topbar.Size = UDim2.new(1, 0, 0, 42)
+topbar.BackgroundColor3 = Color3.fromRGB(26, 29, 41)
+topbar.BorderSizePixel = 0
+topbar.Parent = main
+corner(topbar, 12)
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Text = "APL Auto-Trade"
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 14
+titleLbl.TextColor3 = Color3.fromRGB(240, 244, 255)
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.BackgroundTransparency = 1
+titleLbl.Size = UDim2.new(0, 170, 0, 20)
+titleLbl.Position = UDim2.fromOffset(14, 4)
+titleLbl.Parent = topbar
+
+local creditLbl = Instance.new("TextLabel")
+creditLbl.Text = "Made by ZION"
+creditLbl.Font = Enum.Font.GothamSemibold
+creditLbl.TextSize = 10
+creditLbl.TextColor3 = Color3.fromRGB(120, 195, 255)
+creditLbl.TextXAlignment = Enum.TextXAlignment.Left
+creditLbl.BackgroundTransparency = 1
+creditLbl.Size = UDim2.new(0, 170, 0, 14)
+creditLbl.Position = UDim2.fromOffset(14, 23)
+creditLbl.Parent = topbar
+
+-- Role Toggle Pill (SENDER / RECEIVER)
+roleBtn = Instance.new("TextButton")
+roleBtn.Size = UDim2.fromOffset(96, 26)
+roleBtn.Position = UDim2.new(1, -172, 0.5, -13)
+roleBtn.BackgroundColor3 = Color3.fromRGB(45, 115, 225)
+roleBtn.Text = "SENDER"
+roleBtn.Font = Enum.Font.GothamBold
+roleBtn.TextSize = 11
+roleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+roleBtn.Parent = topbar
+corner(roleBtn, 6)
+
+-- Minimize & Close
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(26, 26)
+minBtn.Position = UDim2.new(1, -68, 0.5, -13)
+minBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 68)
+minBtn.Text = "-"
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 16
+minBtn.TextColor3 = Color3.fromRGB(220, 225, 240)
+minBtn.Parent = topbar
+corner(minBtn, 6)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(26, 26)
+closeBtn.Position = UDim2.new(1, -36, 0.5, -13)
+closeBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 65)
+closeBtn.Text = "X"
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.Parent = topbar
+corner(closeBtn, 6)
+
+-- Dragging support
+do
+    local dragging, dragStart, startPos
+    table.insert(connections, topbar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = main.Position
+        end
+    end))
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end))
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+end
+
+-- Content container (hidden when minimized)
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, -20, 1, -52)
+body.Position = UDim2.fromOffset(10, 48)
+body.BackgroundTransparency = 1
+body.Parent = main
+
+local minimized = false
+local expandedSize = UDim2.fromOffset(420, 490)
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    body.Visible = not minimized
+    if minimized then
+        expandedSize = main.Size
+        main.Size = UDim2.fromOffset(main.AbsoluteSize.X, 42)
+    else
+        main.Size = expandedSize
+    end
+    minBtn.Text = minimized and "+" or "-"
+end)
+
+-- Bottom-Right Resize Handle
+local resizeHandle = Instance.new("TextButton")
+resizeHandle.Name = "ResizeHandle"
+resizeHandle.Size = UDim2.fromOffset(18, 18)
+resizeHandle.Position = UDim2.new(1, -18, 1, -18)
+resizeHandle.BackgroundTransparency = 1
+resizeHandle.Text = "◢"
+resizeHandle.Font = Enum.Font.GothamBold
+resizeHandle.TextSize = 13
+resizeHandle.TextColor3 = Color3.fromRGB(115, 130, 165)
+resizeHandle.ZIndex = 10
+resizeHandle.Parent = main
+
+do
+    local resizing = false
+    local resizeStart, startSize
+    table.insert(connections, resizeHandle.InputBegan:Connect(function(input)
+        if not minimized and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            resizing = true
+            resizeStart = input.Position
+            startSize = main.AbsoluteSize
+        end
+    end))
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        if resizing and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - resizeStart
+            local newW = math.clamp(math.floor(startSize.X + delta.X), 360, 780)
+            local newH = math.clamp(math.floor(startSize.Y + delta.Y), 340, 740)
+            expandedSize = UDim2.fromOffset(newW, newH)
+            main.Size = expandedSize
+        end
+    end))
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            resizing = false
+        end
+    end))
+end
+
+-- Receiver Row
+local recvRow = Instance.new("Frame")
+recvRow.Size = UDim2.new(1, 0, 0, 34)
+recvRow.BackgroundTransparency = 1
+recvRow.Parent = body
+
+local recvLbl = Instance.new("TextLabel")
+recvLbl.Text = "Target:"
+recvLbl.Font = Enum.Font.GothamSemibold
+recvLbl.TextSize = 12
+recvLbl.TextColor3 = Color3.fromRGB(170, 180, 205)
+recvLbl.TextXAlignment = Enum.TextXAlignment.Left
+recvLbl.BackgroundTransparency = 1
+recvLbl.Size = UDim2.fromOffset(52, 34)
+recvLbl.Parent = recvRow
+
+receiverBox = Instance.new("TextBox")
+receiverBox.Size = UDim2.new(1, -158, 0, 30)
+receiverBox.Position = UDim2.fromOffset(54, 2)
+receiverBox.BackgroundColor3 = Color3.fromRGB(28, 32, 46)
+receiverBox.Text = receiverUsername
+receiverBox.PlaceholderText = "Username Receiver..."
+receiverBox.Font = Enum.Font.Gotham
+receiverBox.TextSize = 13
+receiverBox.TextColor3 = Color3.fromRGB(240, 245, 255)
+receiverBox.ClearTextOnFocus = false
+receiverBox.Parent = recvRow
+corner(receiverBox, 6)
+stroke(receiverBox, Color3.fromRGB(52, 60, 82), 1)
+
+receiverBox.FocusLost:Connect(function()
+    receiverUsername = receiverBox.Text:gsub("%s+", "")
+end)
+
+local pickPlayerIdx = 0
+local pickPlayerBtn = Instance.new("TextButton")
+pickPlayerBtn.Size = UDim2.fromOffset(96, 30)
+pickPlayerBtn.Position = UDim2.new(1, -96, 0, 2)
+pickPlayerBtn.BackgroundColor3 = Color3.fromRGB(48, 56, 78)
+pickPlayerBtn.Text = "Pick Server"
+pickPlayerBtn.Font = Enum.Font.GothamSemibold
+pickPlayerBtn.TextSize = 11
+pickPlayerBtn.TextColor3 = Color3.fromRGB(230, 238, 255)
+pickPlayerBtn.Parent = recvRow
+corner(pickPlayerBtn, 6)
+
+pickPlayerBtn.MouseButton1Click:Connect(function()
+    local others = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= lp then table.insert(others, p.Name) end
+    end
+    if #others == 0 then
+        setStatus("Tidak ada player lain di server.", Color3.fromRGB(255, 175, 80))
+        return
+    end
+    pickPlayerIdx = (pickPlayerIdx % #others) + 1
+    receiverUsername = others[pickPlayerIdx]
+    receiverBox.Text = receiverUsername
+    setStatus("Target diset ke: " .. receiverUsername, Color3.fromRGB(130, 210, 255))
+end)
+
+-- Filter Tabs + Refresh Row
+local filterRow = Instance.new("Frame")
+filterRow.Size = UDim2.new(1, 0, 0, 28)
+filterRow.Position = UDim2.fromOffset(0, 40)
+filterRow.BackgroundTransparency = 1
+filterRow.Parent = body
+
+local filterBtns = {}
+local filters = {
+    { id = "ALL", label = "All", w = 44 },
+    { id = "SECRET", label = "Div/Sec", w = 62 },
+    { id = "PET", label = "Pets", w = 48 },
+    { id = "GEAR", label = "Gear", w = 48 },
+    { id = "OTHER", label = "Items", w = 52 },
+}
+
+local refreshInventoryUI -- forward decl
+
+local curX = 0
+for _, f in ipairs(filters) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(f.w, 26)
+    b.Position = UDim2.fromOffset(curX, 1)
+    curX = curX + f.w + 4
+    b.BackgroundColor3 = (f.id == activeFilter) and Color3.fromRGB(52, 120, 230) or Color3.fromRGB(32, 36, 50)
+    b.Text = f.label
+    b.Font = Enum.Font.GothamSemibold
+    b.TextSize = 11
+    b.TextColor3 = Color3.fromRGB(235, 240, 255)
+    b.Parent = filterRow
+    corner(b, 6)
+    filterBtns[f.id] = b
+    b.MouseButton1Click:Connect(function()
+        activeFilter = f.id
+        for fid, fb in pairs(filterBtns) do
+            fb.BackgroundColor3 = (fid == activeFilter) and Color3.fromRGB(52, 120, 230) or Color3.fromRGB(32, 36, 50)
+        end
+        if refreshInventoryUI then refreshInventoryUI() end
+    end)
+end
+
+local refreshBtn = Instance.new("TextButton")
+refreshBtn.Size = UDim2.fromOffset(88, 26)
+refreshBtn.Position = UDim2.new(1, -88, 0, 1)
+refreshBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 95)
+refreshBtn.Text = "Refresh Inv"
+refreshBtn.Font = Enum.Font.GothamBold
+refreshBtn.TextSize = 11
+refreshBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+refreshBtn.Parent = filterRow
+corner(refreshBtn, 6)
+
+-- Inventory Scroll List
+listScroll = Instance.new("ScrollingFrame")
+listScroll.Size = UDim2.new(1, 0, 1, -158)
+listScroll.Position = UDim2.fromOffset(0, 74)
+listScroll.BackgroundColor3 = Color3.fromRGB(14, 16, 23)
+listScroll.BorderSizePixel = 0
+listScroll.ScrollBarThickness = 5
+listScroll.CanvasSize = UDim2.fromOffset(0, 0)
+listScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+listScroll.Parent = body
+corner(listScroll, 8)
+stroke(listScroll, Color3.fromRGB(40, 46, 64), 1)
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 5)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = listScroll
+
+local listPad = Instance.new("UIPadding")
+listPad.PaddingTop = UDim.new(0, 6)
+listPad.PaddingBottom = UDim.new(0, 6)
+listPad.PaddingLeft = UDim.new(0, 6)
+listPad.PaddingRight = UDim.new(0, 6)
+listPad.Parent = listScroll
+
+-- Bottom Action Row
+local bottomBar = Instance.new("Frame")
+bottomBar.Size = UDim2.new(1, 0, 0, 76)
+bottomBar.Position = UDim2.new(0, 0, 1, -76)
+bottomBar.BackgroundTransparency = 1
+bottomBar.Parent = body
+
+local clearBtn = Instance.new("TextButton")
+clearBtn.Size = UDim2.fromOffset(92, 38)
+clearBtn.Position = UDim2.fromOffset(0, 4)
+clearBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 84)
+clearBtn.Text = "Reset Qty"
+clearBtn.Font = Enum.Font.GothamBold
+clearBtn.TextSize = 12
+clearBtn.TextColor3 = Color3.fromRGB(235, 240, 255)
+clearBtn.Parent = bottomBar
+corner(clearBtn, 8)
+
+toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.new(1, -100, 0, 38)
+toggleBtn.Position = UDim2.fromOffset(100, 4)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(36, 165, 95)
+toggleBtn.Text = "START AUTO-TRADE"
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 14
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Parent = bottomBar
+corner(toggleBtn, 8)
+
+statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, 0, 0, 26)
+statusLabel.Position = UDim2.fromOffset(0, 48)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Siap. Pilih jumlah item lalu klik START AUTO-TRADE."
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 11
+statusLabel.TextColor3 = Color3.fromRGB(175, 190, 215)
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+statusLabel.Parent = bottomBar
+
+-- Render Inventory Rows
+refreshInventoryUI = function()
+    for _, child in ipairs(listScroll:GetChildren()) do
+        if child:IsA("Frame") or child:IsA("TextLabel") then
+            child:Destroy()
+        end
+    end
+
+    local entries = scanInventoryEntries()
+    local shown = 0
+
+    for idx, e in ipairs(entries) do
+        local passFilter = (activeFilter == "ALL")
+            or (activeFilter == "SECRET" and e.category == "SECRET")
+            or (activeFilter == "PET" and e.isPet == true)
+            or (activeFilter == "GEAR" and e.isGear == true)
+            or (activeFilter == "OTHER" and e.category == "OTHER")
+
+        if passFilter then
+            shown = shown + 1
+            local curQty = math.min(math.max(0, math.floor(tonumber(selectedQty[e.id]) or 0)), e.owned)
+            selectedQty[e.id] = curQty
+
+            local row = Instance.new("Frame")
+            row.Size = UDim2.new(1, -4, 0, 38)
+            row.BackgroundColor3 = (curQty > 0) and Color3.fromRGB(28, 42, 38) or Color3.fromRGB(24, 27, 38)
+            row.BorderSizePixel = 0
+            row.LayoutOrder = idx
+            row.Parent = listScroll
+            corner(row, 6)
+
+            local badge = Instance.new("TextLabel")
+            badge.Size = UDim2.fromOffset(58, 20)
+            badge.Position = UDim2.fromOffset(6, 9)
+            badge.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
+            badge.Text = e.badge
+            badge.Font = Enum.Font.GothamBold
+            badge.TextSize = 9
+            badge.TextColor3 = e.color
+            badge.Parent = row
+            corner(badge, 4)
+
+            local nameLbl = Instance.new("TextLabel")
+            nameLbl.Size = UDim2.new(1, -210, 0, 18)
+            nameLbl.Position = UDim2.fromOffset(70, 3)
+            nameLbl.BackgroundTransparency = 1
+            nameLbl.Text = e.name
+            nameLbl.Font = Enum.Font.GothamSemibold
+            nameLbl.TextSize = 12
+            nameLbl.TextColor3 = Color3.fromRGB(238, 242, 255)
+            nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+            nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            nameLbl.Parent = row
+
+            local ownLbl = Instance.new("TextLabel")
+            ownLbl.Size = UDim2.new(1, -210, 0, 14)
+            ownLbl.Position = UDim2.fromOffset(70, 21)
+            ownLbl.BackgroundTransparency = 1
+            ownLbl.Text = "Owned: x" .. tostring(e.owned)
+            ownLbl.Font = Enum.Font.Gotham
+            ownLbl.TextSize = 10
+            ownLbl.TextColor3 = Color3.fromRGB(145, 155, 180)
+            ownLbl.TextXAlignment = Enum.TextXAlignment.Left
+            ownLbl.Parent = row
+
+            local qtyBox = Instance.new("TextBox")
+            qtyBox.Size = UDim2.fromOffset(42, 24)
+            qtyBox.Position = UDim2.new(1, -104, 0.5, -12)
+            qtyBox.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
+            qtyBox.Text = tostring(curQty)
+            qtyBox.Font = Enum.Font.GothamBold
+            qtyBox.TextSize = 12
+            qtyBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+            qtyBox.ClearTextOnFocus = false
+            qtyBox.Parent = row
+            corner(qtyBox, 4)
+
+            local function applyQty(n)
+                n = math.clamp(math.floor(tonumber(n) or 0), 0, e.owned)
+                selectedQty[e.id] = n
+                qtyBox.Text = tostring(n)
+                row.BackgroundColor3 = (n > 0) and Color3.fromRGB(28, 42, 38) or Color3.fromRGB(24, 27, 38)
+            end
+
+            local minusBtn = Instance.new("TextButton")
+            minusBtn.Size = UDim2.fromOffset(24, 24)
+            minusBtn.Position = UDim2.new(1, -132, 0.5, -12)
+            minusBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 76)
+            minusBtn.Text = "-"
+            minusBtn.Font = Enum.Font.GothamBold
+            minusBtn.TextSize = 14
+            minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+            minusBtn.Parent = row
+            corner(minusBtn, 4)
+            minusBtn.MouseButton1Click:Connect(function() applyQty((selectedQty[e.id] or 0) - 1) end)
+
+            local plusBtn = Instance.new("TextButton")
+            plusBtn.Size = UDim2.fromOffset(24, 24)
+            plusBtn.Position = UDim2.new(1, -58, 0.5, -12)
+            plusBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 76)
+            plusBtn.Text = "+"
+            plusBtn.Font = Enum.Font.GothamBold
+            plusBtn.TextSize = 14
+            plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+            plusBtn.Parent = row
+            corner(plusBtn, 4)
+            plusBtn.MouseButton1Click:Connect(function() applyQty((selectedQty[e.id] or 0) + 1) end)
+
+            local maxBtn = Instance.new("TextButton")
+            maxBtn.Size = UDim2.fromOffset(28, 24)
+            maxBtn.Position = UDim2.new(1, -30, 0.5, -12)
+            maxBtn.BackgroundColor3 = Color3.fromRGB(48, 105, 195)
+            maxBtn.Text = "ALL"
+            maxBtn.Font = Enum.Font.GothamBold
+            maxBtn.TextSize = 9
+            maxBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+            maxBtn.Parent = row
+            corner(maxBtn, 4)
+            maxBtn.MouseButton1Click:Connect(function()
+                if (selectedQty[e.id] or 0) >= e.owned then
+                    applyQty(0)
+                else
+                    applyQty(e.owned)
+                end
+            end)
+
+            qtyBox.FocusLost:Connect(function()
+                applyQty(qtyBox.Text)
+            end)
+        end
+    end
+
+    if shown == 0 then
+        local emptyLbl = Instance.new("TextLabel")
+        emptyLbl.Size = UDim2.new(1, -10, 0, 36)
+        emptyLbl.BackgroundTransparency = 1
+        emptyLbl.Text = "Tidak ada item tradeable di kategori ini."
+        emptyLbl.Font = Enum.Font.Gotham
+        emptyLbl.TextSize = 12
+        emptyLbl.TextColor3 = Color3.fromRGB(130, 140, 165)
+        emptyLbl.Parent = listScroll
+    end
+end
+
+refreshBtn.MouseButton1Click:Connect(function()
+    refreshInventoryUI()
+    setStatus("Inventory diperbarui.", Color3.fromRGB(130, 220, 175))
+end)
+
+clearBtn.MouseButton1Click:Connect(function()
+    table.clear(selectedQty)
+    refreshInventoryUI()
+    setStatus("Semua jumlah di-reset ke 0.", Color3.fromRGB(190, 200, 220))
+end)
+
+roleBtn.MouseButton1Click:Connect(function()
+    if autoRunning then
+        setStatus("Matikan START dulu sebelum ganti role.", Color3.fromRGB(255, 175, 80))
+        return
+    end
+    if roleMode == "SENDER" then
+        roleMode = "RECEIVER"
+        roleBtn.Text = "RECEIVER"
+        roleBtn.BackgroundColor3 = Color3.fromRGB(140, 80, 220)
+        setStatus("Mode RECEIVER: klik START untuk auto-accept & auto-ready.", Color3.fromRGB(195, 160, 255))
+    else
+        roleMode = "SENDER"
+        roleBtn.Text = "SENDER"
+        roleBtn.BackgroundColor3 = Color3.fromRGB(45, 115, 225)
+        setStatus("Mode SENDER: pilih jumlah item lalu klik START.", Color3.fromRGB(145, 200, 255))
+    end
+end)
+
+local function setRunningUI(on)
+    autoRunning = on
+    if on then
+        toggleBtn.Text = "STOP AUTO-TRADE"
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(200, 55, 65)
+    else
+        toggleBtn.Text = "START AUTO-TRADE"
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(36, 165, 95)
+    end
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+    if autoRunning then
+        setRunningUI(false)
+        setStatus("Dihentikan oleh user.", Color3.fromRGB(255, 175, 80))
+        return
+    end
+    receiverUsername = receiverBox.Text:gsub("%s+", "")
+    if roleMode == "SENDER" then
+        if receiverUsername == "" then
+            setStatus("Isi username Receiver dulu!", Color3.fromRGB(255, 110, 110))
+            return
+        end
+        local batch = buildSelectedTradeBatch()
+        if #batch == 0 then
+            setStatus("Pilih minimal 1 item (qty > 0) dulu!", Color3.fromRGB(255, 110, 110))
+            return
+        end
+        setRunningUI(true)
+        setStatus("Mencari " .. receiverUsername .. " di server...", Color3.fromRGB(130, 220, 255))
+    else
+        setRunningUI(true)
+        setStatus("RECEIVER aktif: menunggu request trade...", Color3.fromRGB(195, 160, 255))
+    end
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+    if getgenv().APL_QTY_TRADE_CLEANUP then
+        pcall(getgenv().APL_QTY_TRADE_CLEANUP)
+    end
+end)
+
+-- ============================================================
+-- TRADE EVENT HANDLER
+-- ============================================================
+local function resetTradeState()
+    tradeActive = false
+    tradeStartedAt = 0
+    itemsAdding = false
+    itemsAddedDone = false
+    readySent = false
+    lastAddedBatch = {}
+end
+
+local function hasAnyOfferItem(side)
+    if type(side) ~= "table" then return false end
+    if type(side.eggs) == "table" and #side.eggs > 0 then return true end
+    if type(side.pets) == "table" and #side.pets > 0 then return true end
+    if type(side.gear) == "table" and #side.gear > 0 then return true end
+    if type(side.chars) == "table" and #side.chars > 0 then return true end
+    return false
+end
+
+table.insert(connections, TradeEv.OnClientEvent:Connect(function(evName, payload)
+    if not alive or not autoRunning then return end
+
+    if evName == "request" and type(payload) == "table" then
+        if roleMode == "RECEIVER" then
+            setStatus("Accept trade dari " .. tostring(payload.from) .. "...", Color3.fromRGB(140, 230, 170))
+            task.spawn(function()
+                safeTradeCall("yes", payload.fromId)
+            end)
+        end
+        return
+    end
+
+    if evName == "open" or evName == "update" then
+        if type(payload) ~= "table" then return end
+        if evName == "open" then
+            tradeActive = true
+            tradeStartedAt = os.clock()
+            itemsAdding = false
+            itemsAddedDone = false
+            readySent = false
+            lastAddedBatch = {}
+            setStatus("Trade terbuka dengan " .. tostring(payload.partner), Color3.fromRGB(130, 220, 255))
+        end
+
+        if roleMode == "SENDER" then
+            if not itemsAdding and not itemsAddedDone then
+                itemsAdding = true
+                task.spawn(function()
+                    local batch = buildSelectedTradeBatch()
+                    if #batch == 0 then
+                        setStatus("Item target habis -> cancel trade.", Color3.fromRGB(255, 175, 80))
+                        safeTradeCall("cancel")
+                        return
+                    end
+                    local MAX_TRADE_SLOTS = 8
+                    local added = {}
+                    local slotsUsed = 0
+                    for _, item in ipairs(batch) do
+                        if slotsUsed >= MAX_TRADE_SLOTS then
+                            break
+                        end
+                        local res
+                        if item.kind == "pet" then
+                            if item.equipped and PetRF then
+                                pcall(function() PetRF:InvokeServer("unequip") end)
+                                task.wait(0.3)
+                            end
+                            setStatus(string.format("Add Pet (%d/8): %s", slotsUsed + 1, item.name), Color3.fromRGB(190, 210, 255))
+                            res = safeTradeCall("add", "pet", item.key)
+                        elseif item.kind == "gear" then
+                            setStatus(string.format("Add Gear (%d/8): %s", slotsUsed + 1, item.name), Color3.fromRGB(190, 210, 255))
+                            res = safeTradeCall("add", "gear", item.key)
+                        else
+                            setStatus(string.format("Add Item (%d/8): %s x%d", slotsUsed + 1, item.name, item.qty), Color3.fromRGB(190, 210, 255))
+                            res = safeTradeCall("add", "egg", item.key, item.qty)
+                        end
+
+                        if res and res.ok then
+                            table.insert(added, item)
+                            slotsUsed = slotsUsed + 1
+                        else
+                            local errMsg = string.lower(tostring(res and res.msg or ""))
+                            if string.find(errMsg, "full") or string.find(errMsg, "max") or string.find(errMsg, "limit") or string.find(errMsg, "8") then
+                                break
+                            end
+                        end
+                        task.wait(0.12)
+                    end
+                    lastAddedBatch = added
+                    itemsAdding = false
+                    itemsAddedDone = (#added > 0)
+                    if itemsAddedDone then
+                        task.wait(0.25)
+                        for attempt = 1, 3 do
+                            if not tradeActive or not alive or not autoRunning then break end
+                            setStatus(string.format("Offer %d/8 masuk -> Auto READY...", slotsUsed), Color3.fromRGB(120, 235, 160))
+                            local r = safeTradeCall("ready", true)
+                            if r and r.ok then
+                                readySent = true
+                                break
+                            end
+                            task.wait(0.35)
+                        end
+                    else
+                        safeTradeCall("cancel")
+                    end
+                end)
+            elseif itemsAddedDone and hasAnyOfferItem(payload.you) and not payload.youReady and not readySent then
+                readySent = true
+                task.spawn(function()
+                    task.wait(0.25)
+                    local r = safeTradeCall("ready", true)
+                    if not (r and r.ok) then readySent = false end
+                end)
+            end
+        else
+            -- Receiver: auto READY jika Sender sudah READY, ATAU jika offer Sender sudah penuh 8 slot!
+            local theirSlots = (type(payload.them) == "table") and (
+                #(payload.them.eggs or {}) + #(payload.them.pets or {}) + #(payload.them.gear or {}) + #(payload.them.chars or {})
+            ) or 0
+            if hasAnyOfferItem(payload.them) and (payload.themReady or theirSlots >= 8) and not payload.youReady and not readySent then
+                readySent = true
+                task.spawn(function()
+                    task.wait(0.25)
+                    setStatus(string.format("Offer masuk (%d slot) -> Auto READY...", theirSlots), Color3.fromRGB(120, 235, 160))
+                    local r = safeTradeCall("ready", true)
+                                        if not (r and r.ok) then readySent = false end
+                end)
+            end
+        end
+        return
+    end
+
+    if evName == "done" then
+        if roleMode == "SENDER" then
+            for _, item in ipairs(lastAddedBatch) do
+                selectedQty[item.entryId] = math.max(0, (selectedQty[item.entryId] or 0) - item.qty)
+            end
+            local stillLeft = #buildSelectedTradeBatch() > 0
+            if not stillLeft then
+                setRunningUI(false)
+                setStatus("TRADE SELESAI! Semua item target terkirim.", Color3.fromRGB(80, 240, 140))
+            else
+                setStatus("Trade selesai, lanjut sisa kuota...", Color3.fromRGB(120, 235, 160))
+            end
+        else
+            setStatus("TRADE SELESAI! Standby menunggu trade berikutnya...", Color3.fromRGB(80, 240, 140))
+        end
+        resetTradeState()
+        dismissTradeDonePopup()
+        task.delay(0.5, refreshInventoryUI)
+        return
+    end
+
+    if evName == "closed" or evName == "failed" or evName == "declined" then
+        setStatus("Trade batal (" .. tostring(evName) .. ").", Color3.fromRGB(255, 155, 90))
+        resetTradeState()
+    end
+end))
+
+-- ============================================================
+-- MAIN LOOP
+-- ============================================================
+task.spawn(function()
+    while alive and not getPlayerData() do
+        task.wait(0.5)
+    end
+    if alive then
+        refreshInventoryUI()
+    end
+
+    while alive do
+        if autoRunning and roleMode == "SENDER" then
+            if tradeActive and (os.clock() - tradeStartedAt) > 25 then
+                setStatus("Trade timeout -> cancel...", Color3.fromRGB(255, 150, 90))
+                safeTradeCall("cancel")
+                resetTradeState()
+            elseif not tradeActive then
+                local batch = buildSelectedTradeBatch()
+                if #batch == 0 then
+                    setRunningUI(false)
+                    setStatus("Semua item target selesai / tidak tersedia.", Color3.fromRGB(80, 240, 140))
+                else
+                    local targetLow = string.lower(receiverUsername)
+                    -- 1. Cari player di Players (cocokkan Name, DisplayName, atau prefix)
+                    local targetPlayer = nil
+                    for _, plr in ipairs(Players:GetPlayers()) do
+                        if plr ~= lp then
+                            local nLow = string.lower(plr.Name)
+                            local dLow = string.lower(plr.DisplayName or "")
+                            if nLow == targetLow or dLow == targetLow then
+                                targetPlayer = plr
+                                break
+                            end
+                        end
+                    end
+                    if not targetPlayer then
+                        for _, plr in ipairs(Players:GetPlayers()) do
+                            if plr ~= lp then
+                                local nLow = string.lower(plr.Name)
+                                local dLow = string.lower(plr.DisplayName or "")
+                                if string.find(nLow, targetLow, 1, true) == 1 or string.find(dLow, targetLow, 1, true) == 1 then
+                                    targetPlayer = plr
+                                    break
+                                end
+                            end
+                        end
+                    end
+
+                    -- 2. Cocokkan juga dengan TradeRF("players") berdasarkan UserId atau Name
+                    local targetId = targetPlayer and targetPlayer.UserId or nil
+                    local targetName = targetPlayer and targetPlayer.Name or receiverUsername
+                    local isBusy, isLocked = false, false
+
+                    local res = safeTradeCall("players")
+                    if res and res.ok and type(res.list) == "table" then
+                        for _, p in ipairs(res.list) do
+                            local pid = tonumber(p.id)
+                            local pNameLow = string.lower(tostring(p.name or ""))
+                            if (targetId and pid == targetId) or pNameLow == targetLow then
+                                targetId = pid
+                                targetName = tostring(p.name or targetName)
+                                isBusy = p.busy == true
+                                isLocked = p.locked == true
+                                break
+                            end
+                        end
+                    end
+
+                    if not targetId then
+                        setStatus("Menunggu " .. receiverUsername .. " ada di server...", Color3.fromRGB(255, 200, 100))
+                    elseif isLocked then
+                        setStatus(targetName .. " tidak bisa trade (region locked)!", Color3.fromRGB(255, 110, 110))
+                    elseif isBusy then
+                        setStatus(targetName .. " sedang sibuk (busy)...", Color3.fromRGB(255, 190, 95))
+                    else
+                        setStatus("Kirim request trade ke " .. targetName .. "...", Color3.fromRGB(130, 220, 255))
+                        local askRes = safeTradeCall("ask", targetId)
+                        if askRes and askRes.ok then
+                            tradeStartedAt = os.clock()
+                            local waitStart = os.clock()
+                            while alive and autoRunning and not tradeActive and (os.clock() - waitStart) < 8 do
+                                task.wait(0.2)
+                            end
+                        else
+                            setStatus("Ask gagal: " .. tostring(askRes and askRes.msg or "unknown"), Color3.fromRGB(255, 120, 120))
+                        end
+                    end
+                end
+            end
+        end
+        task.wait(1.2)
+    end
+end)
+
+getgenv().APL_QTY_TRADE_CLEANUP = function()
+    alive = false
+    autoRunning = false
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(connections)
+    if screenGui then
+        pcall(function() screenGui:Destroy() end)
+    end
+end
